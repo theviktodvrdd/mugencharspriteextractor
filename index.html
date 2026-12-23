@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Desmontador Mugen</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,sans-serif;max-width:720px;margin:auto;padding:16px;background:Canvas;color:CanvasText}
+h1{font:900 2rem Impact,sans-serif;border-bottom:6px solid #d9480f;margin-top:0}
+label{display:block;margin:12px 0 4px}
+select,input[type=text],button{font:inherit;padding:8px;width:100%;box-sizing:border-box}
+button{background:#d9480f;color:#fff;border:0;border-radius:6px;margin-top:16px;font-weight:700}
+button:disabled{opacity:.4}
+#prev{display:flex;gap:8px;overflow:auto;margin-top:8px;align-items:flex-end;min-height:80px;background:#7775;padding:8px}
+#prev canvas{image-rendering:pixelated}
+progress{width:100%}
+</style></head><body>
+<h1>Desmontador Mugen</h1>
+<p>Envie o .zip do personagem. Tudo roda no seu aparelho, nada é enviado.</p>
+<input type="file" id="file" accept=".zip">
+<p id="msg" role="status"></p>
+<div id="ui" hidden>
+<label>Personagem (.def)</label><select id="def"></select>
+<label>Codificação dos nomes</label><select id="enc"><option value="auto">Automática</option><option value="shift_jis">Japonês</option><option value="gbk">Chinês</option></select>
+<label>Paleta</label><select id="pal"></select>
+<label>Grupos que mantêm a cor original (ex.: 1000-1999, 6000)</label><input type="text" id="keep">
+<label>Grupos que sempre recebem a paleta</label><input type="text" id="force">
+<label>Conferir cores por animação</label><select id="anim"></select><div id="prev"></div>
+<button id="go">Exportar sprites em .zip</button><progress id="bar" value="0" hidden></progress>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let zip,C;
+const say=t=>$('msg').textContent=t;
+const norm=p=>p.replace(/\\/g,'/').replace(/^\.\//,'').toLowerCase();
+function find(dir,p){if(!p)return null;p=norm(p.replace(/"/g,'').trim());
+ const all=Object.values(zip.files).filter(f=>!f.dir);
+ return all.find(f=>norm(f.name)===norm(dir)+p)||all.find(f=>norm(f.name).split('/').pop()===p.split('/').pop())}
+async function text(f){const b=await f.async('uint8array'),e=$('enc').value;
+ if(e!=='auto')return new TextDecoder(e).decode(b);
+ try{return new TextDecoder('utf-8',{fatal:true}).decode(b)}catch{return new TextDecoder('windows-1252').decode(b)}}
+function filesOf(t){let sec='',o={};for(let l of t.split(/\r?\n/)){l=l.split(';')[0].trim();
+ if(l[0]==='[')sec=l.toLowerCase();else if(sec.startsWith('[files]')&&l.includes('=')){const i=l.indexOf('=');o[l.slice(0,i).trim().toLowerCase()]=l.slice(i+1).trim()}}return o}
+
+/* ---------- SFF ---------- */
+function loadSFF(b){
+ const d=new DataView(b.buffer,b.byteOffset,b.byteLength),u16=o=>d.getUint16(o,true),i16=o=>d.getInt16(o,true),u32=o=>d.getUint32(o,true);
+ if(new TextDecoder().decode(b.subarray(0,11))!=='ElecbyteSpr')throw Error('Arquivo SFF inválido');
+ const s={v:b[15]===2?2:1,sp:[],pals:[],b};
+ if(s.v===1){let o=u32(24),n=u32(20),last=null;
+  for(let k=0;k<n&&o&&o+32<=b.length;k++){
+   const len=u32(o+4),p={ax:i16(o+8),ay:i16(o+10),g:u16(o+12),i:u16(o+14),link:null,fmt:'pcx',pal:null};
+   if(!len)p.link=u16(o+16);else{p.data=b.subarray(o+32,o+32+len);const q=p.data;
+    if(!b[o+18]&&q.length>=769&&q[q.length-769]===12){p.pal=[];for(let c=q.length-768;c<q.length;c+=3)p.pal.push([q[c],q[c+1],q[c+2]]);last=p.pal}else p.pal=last}
+   s.sp.push(p);o=u32(o)}
+ }else{
+  const fs=u32(36),ns=u32(40),fp=u32(44),np=u32(48),lofs=u32(52),tofs=u32(60);
+  for(let k=0;k<np;k++){const o=fp+16*k,size=u32(o+12),at=lofs+u32(o+8),n=u16(o+4);
+   const p={g:u16(o),i:u16(o+2),link:u16(o+6),c:null};
+   if(size){p.c=[];for(let q=0;q<Math.min(size,n*4);q+=4)p.c.push([b[at+q],b[at+q+1],b[at+q+2]])}s.pals.push(p)}
+  for(let k=0;k<ns;k++){const o=fs+28*k,size=u32(o+20),at=(u16(o+26)&1?tofs:lofs)+u32(o+16);
+   s.sp.push({g:u16(o),i:u16(o+2),w:u16(o+4),h:u16(o+6),ax:i16(o+8),ay:i16(o+10),link:size?null:u16(o+12),fmt:b[o+14],palIdx:u16(o+24),data:b.subarray(at,at+size)})}
+ }
+ return s}
+const real=(s,p)=>{for(let n=0;p&&p.link!=null&&n<64;n++)p=s.sp[p.link];return p};
+function v2pal(s,i){let p=s.pals[i];for(let n=0;p&&!p.c&&n<32;n++)p=s.pals[p.link];return p&&p.c}
+function pcx(q){const w=(q[8]|q[9]<<8)-(q[4]|q[5]<<8)+1,h=(q[10]|q[11]<<8)-(q[6]|q[7]<<8)+1,bpl=q[66]|q[67]<<8;
+ if(q[65]!==1)throw Error('PCX não suportado');
+ const t=new Uint8Array(bpl*h);let i=128,j=0;
+ while(j<t.length&&i<q.length){let v=q[i++],n=1;if(v>=192){n=v&63;v=q[i++]}t.fill(v,j,j+=n);j=Math.min(j,t.length)}
+ const px=new Uint8Array(w*h);for(let y=0;y<h;y++)px.set(t.subarray(y*bpl,y*bpl+Math.min(w,bpl)),y*w);return{w,h,px}}
+function rle8(s,o){let i=0,j=0;while(i<s.length&&j<o.length){let c=s[i++],n=1;if((c&192)===64){n=c&63;c=s[i++]}for(;n>0&&j<o.length;n--)o[j++]=c}}
+function rle5(s,o){let i=0,j=0;while(j<o.length&&i<s.length){let rl=s[i++],dl=s[i]&127,c=0;if(s[i]>>7)c=s[++i];i++;
+ for(;;){if(j<o.length)o[j++]=c;if(--rl<0){if(--dl<0)break;c=s[i]&31;rl=s[i++]>>5}}}}
+function lz5(s,o){let i=1,j=0,ct=s[0],cts=0,rb=0,rbc=0;
+ while(j<o.length&&i<s.length){let d=s[i++],n;
+  if(ct&(1<<cts)){
+   if(!(d&63)){d=((d<<2)|s[i++])+1;n=s[i++]+2}
+   else{rb|=(d&192)>>rbc;rbc+=2;n=d&63;if(rbc<8)d=s[i++]+1;else{d=rb+1;rb=rbc=0}}
+   for(;n>=0;n--)if(j<o.length){o[j]=j>=d?o[j-d]:0;j++}
+  }else{if(!(d&224))n=s[i++]+8;else{n=d>>5;d&=31}for(;n>0&&j<o.length;n--)o[j++]=d}
+  if(++cts>=8){ct=s[i++];cts=0}}}
+/* PNG indexado: lê os índices para poder trocar a paleta */
+async function pngIdx(q){const d=new DataView(q.buffer,q.byteOffset),idat=[];let o=8,w,h,depth,type;
+ while(o+8<=q.length){const n=d.getUint32(o),t=String.fromCharCode(...q.subarray(o+4,o+8));
+  if(t==='IHDR'){w=d.getUint32(o+8);h=d.getUint32(o+12);depth=q[o+16];type=q[o+17]}
+  if(t==='IDAT')idat.push(q.subarray(o+8,o+8+n));o+=n+12}
+ if(type!==3&&type!==0)throw Error('PNG não indexado');
+ const raw=new Uint8Array(await new Response(new Blob(idat).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+ const len=Math.ceil(w*depth/8),px=new Uint8Array(w*h);let prev=new Uint8Array(len);
+ for(let y=0;y<h;y++){const f=raw[y*(len+1)],r=raw.slice(y*(len+1)+1,(y+1)*(len+1));
+  for(let x=0;x<len;x++){const a=x?r[x-1]:0,b=prev[x],c=x?prev[x-1]:0,p=a+b-c,pa=Math.abs(p-a),pb=Math.abs(p-b),pc=Math.abs(p-c);
+   r[x]+=[0,a,b,(a+b)>>1,pa<=pb&&pa<=pc?a:pb<=pc?b:c][f]}
+  for(let x=0;x<w;x++)px[y*w+x]=(r[(x*depth)>>3]>>(8-depth-(x*depth)%8))&((1<<depth)-1);prev=r}
+ return{w,h,px}}
+
+/* ---------- paleta e desenho ---------- */
+const ranges=t=>t.split(',').map(x=>x.trim()).filter(Boolean).map(x=>{const[a,b]=x.split('-').map(Number);return[a,b??a]});
+const has=(r,g)=>r.some(([a,b])=>g>=a&&g<=b);
+function paletteFor(p){const s=C.sff,own=s.v===1?(p.pal||C.base):v2pal(s,p.palIdx),ch=C.pals[$('pal').value]?.c;
+ if(!ch||has(ranges($('keep').value),p.g))return own;
+ if(has(ranges($('force').value),p.g))return ch;
+ if(s.v===2)return s.pals[p.palIdx]?.g===1?ch:own;
+ let same=0;for(let k=1;k<256;k++)if(own&&C.base&&String(own[k])===String(C.base[k]))same++;
+ return same>=230?ch:own}
+async function pixels(sp){const p=real(C.sff,sp);
+ if(p.fmt===11||p.fmt===12)return null;
+ let r;
+ if(p.fmt==='pcx')r=pcx(p.data);else if(p.fmt===10)r=await pngIdx(p.data[0]===137?p.data:p.data.subarray(4));
+ else{r={w:p.w,h:p.h,px:new Uint8Array(p.w*p.h)};const q=p.data.subarray(4);
+  if(p.fmt===0)r.px.set(p.data.subarray(0,r.px.length));else if(p.fmt===2)rle8(q,r.px);else if(p.fmt===3)rle5(q,r.px);else if(p.fmt===4)lz5(q,r.px);else throw Error('Formato '+p.fmt)}
+ r.pal=paletteFor(sp)||[];return r}
+async function rgba(sp,flip){const p=real(C.sff,sp),q=p.data[0]===137?p.data:p.data.subarray(4);
+ const im=await createImageBitmap(new Blob([q],{type:'image/png'})),c=document.createElement('canvas');
+ c.width=im.width;c.height=im.height;const x=c.getContext('2d'),H=/h/i.test(flip),V=/v/i.test(flip);
+ x.translate(H?c.width:0,V?c.height:0);x.scale(H?-1:1,V?-1:1);x.drawImage(im,0,0);return c}
+function flipped(r,flip){const H=/h/i.test(flip),V=/v/i.test(flip);if(!H&&!V)return r.px;
+ const{w,h,px}=r,o=new Uint8Array(w*h);for(let y=0;y<h;y++)for(let x=0;x<w;x++)o[y*w+x]=px[(V?h-1-y:y)*w+(H?w-1-x:x)];return o}
+async function draw(sp,flip=''){const r=await pixels(sp);if(!r)return rgba(sp,flip);
+ const px=flipped(r,flip),c=document.createElement('canvas'),id=new ImageData(r.w,r.h);c.width=r.w;c.height=r.h;
+ px.forEach((v,k)=>{if(v){const col=r.pal[v]||[v,v,v];id.data.set([col[0],col[1],col[2],255],k*4)}});
+ c.getContext('2d').putImageData(id,0,0);return c}
+
+/* ---------- PNG indexado (sem canvas: muito mais rápido e mantém a paleta) ---------- */
+const CRC=new Uint32Array(256).map((_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n});
+function chunk(type,data){const o=new Uint8Array(data.length+12),d=new DataView(o.buffer);
+ d.setUint32(0,data.length);for(let k=0;k<4;k++)o[4+k]=type.charCodeAt(k);o.set(data,8);
+ let c=~0;for(let k=4;k<o.length-4;k++)c=CRC[(c^o[k])&255]^(c>>>8);d.setUint32(o.length-4,~c>>>0);return o}
+async function png(sp,flip){const r=await pixels(sp);
+ if(!r){const c=await rgba(sp,flip);return new Uint8Array(await(await new Promise(ok=>c.toBlob(ok))).arrayBuffer())}
+ const{w,h}=r,px=flipped(r,flip),raw=new Uint8Array((w+1)*h),head=new Uint8Array(13),d=new DataView(head.buffer),pal=new Uint8Array(768);
+ for(let y=0;y<h;y++)raw.set(px.subarray(y*w,(y+1)*w),y*(w+1)+1);
+ d.setUint32(0,w);d.setUint32(4,h);head[8]=8;head[9]=3;
+ for(let k=0;k<256;k++)pal.set(r.pal[k]||[k,k,k],k*3);
+ const z=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+ const parts=[new Uint8Array([137,80,78,71,13,10,26,10]),chunk('IHDR',head),chunk('PLTE',pal),chunk('tRNS',new Uint8Array(1)),chunk('IDAT',z),chunk('IEND',new Uint8Array(0))];
+ const out=new Uint8Array(parts.reduce((n,p)=>n+p.length,0));let o=0;for(const p of parts){out.set(p,o);o+=p.length}return out}
+
+/* ---------- animações e nomes ---------- */
+const STD={0:'idle',5:'virando',6:'virando_agachado',10:'agachando',11:'agachado',12:'levantando',20:'andar_frente',21:'andar_tras',40:'inicio_pulo',41:'pulo',42:'pulo_frente',43:'pulo_tras',47:'aterrissando',100:'correr',105:'recuo',120:'inicio_defesa',130:'defesa',131:'defesa_agachada',132:'defesa_aerea',170:'derrota',175:'empate',180:'vitoria',190:'intro',195:'provocacao',5000:'apanhando_em_pe',5020:'apanhando_agachado',5030:'apanhando_no_ar',5050:'caindo',5100:'batendo_no_chao',5110:'caido',5120:'levantando_do_chao',5150:'morto'};
+const slug=t=>(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^\p{L}\p{N}]+/gu,'_').replace(/^_+|_+$/g,'').slice(0,40);
+function parseAir(t){const A={};let a,note='';
+ for(const raw of t.split(/\r?\n/)){const l=raw.split(';')[0].trim();
+  if(!l){const c=slug(raw.replace(/^\s*;+/,''));if(c)note=c;continue}
+  const m=l.match(/^\[\s*begin\s+action\s+(\d+)/i);
+  if(m){a=A[+m[1]]={note,f:[]};note='';continue}
+  const f=l.split(',').map(x=>x.trim());
+  if(a&&/^-?\d+$/.test(f[0])&&f.length>=5)a.f.push({g:+f[0],i:+f[1],t:+f[4],flip:f[5]||''})}
+ return A}
+function stateInfo(t){const label={},anim={},body=new Set(),fx=new Set(),helpers=new Set(),states=[];let cur=null;
+ const clean=t.replace(/;.*$/gm,'');
+ for(const block of clean.split(/^(?=\s*\[)/m)){
+  const get=k=>block.match(new RegExp('^\\s*'+k+'\\s*=\\s*([^\\r\\n]*)','im'))?.[1].trim();
+  const sd=block.match(/^\s*\[\s*statedef\s+(-?\d+)/i),m=block.match(/^\s*\[\s*state\s+-1\s*,([^\]]+)\]/i),type=(get('type')||'').toLowerCase();
+  const num=k=>{const v=get(k);return /^s?\s*\d+$/i.test(v||'')?+v.replace(/\D/g,''):null};
+  if(sd){cur=+sd[1];const n=num('anim');if(n!=null)states.push({s:cur,n});continue}
+  if(m&&type==='changestate'){const v=num('value');if(v!=null)label[v]??=slug(m[1])}
+  if(type==='changeanim'){const n=num('value');if(n!=null)states.push({s:cur,n})}
+  if(type==='helper'){const n=num('stateno');if(n!=null)helpers.add(n)}
+  if(type==='explod'){const v=get('anim');if(v&&!/^f/i.test(v)){const n=num('anim');if(n!=null)fx.add(n),states.push({s:cur,n,fx:1})}}
+  if(type==='projectile')for(const k of['projanim','projhitanim','projremanim','projcancelanim']){const n=num(k);if(n!=null&&n>=0)fx.add(n),states.push({s:cur,n,fx:1})}
+ }
+ for(const x of states){if(label[x.s])anim[x.n]??=label[x.s]+(x.fx?'_efeito':'');
+  if(!x.fx)(helpers.has(x.s)?fx:body).add(x.n)}
+ return{anim,body,fx}}
+const guess=n=>n>=200&&n<400?'ataque_em_pe_':n>=400&&n<600?'ataque_agachado_':n>=600&&n<800?'ataque_aereo_':n>=800&&n<1000?'agarrao_':n>=1000&&n<3000?'especial_':n>=3000&&n<5000?'super_':n>=5000&&n<6000?'apanhando_':'anim_';
+function classify(air,info){const bodyS=new Set(),fxS=new Set(),std=new Set();
+ for(const[n,a]of Object.entries(air))for(const f of a.f){const k=f.g+','+f.i;
+  if(STD[n])std.add(k);else if(info.body.has(+n))bodyS.add(k);else if(info.fx.has(+n))fxS.add(k)}
+ return{bodyS,fxS,std}}
+function folder(p){const k=p.g+','+p.i,{bodyS,fxS,std}=C.kind,s=C.sff;
+ if(std.has(k)||p.g===9000)return'character';
+ if(fxS.has(k)&&!bodyS.has(k))return'FX';
+ const r=real(s,p);if(r.fmt===11||r.fmt===12)return'character';
+ let same=true;
+ if(s.v===2)same=s.pals[p.palIdx]?.g===1;
+ else if(p.pal&&C.base){let n=0;for(let k=1;k<256;k++)if(String(p.pal[k])===String(C.base[k]))n++;same=n>=230}
+ return same?'character':'FX'}
+
+/* ---------- carregar ---------- */
+async function load(){
+ say('Lendo personagem...');$('ui').hidden=false;$('go').disabled=true;$('prev').textContent='';
+ const def=zip.file($('def').value),dir=def.name.slice(0,def.name.lastIndexOf('/')+1),F=filesOf(await text(def));
+ const sf=find(dir,F.sprite),af=find(dir,F.anim);
+ if(!sf||!af)throw Error('Faltam o .sff ou o .air indicados no .def');
+ const sff=loadSFF(await sf.async('uint8array')),air=parseAir(await text(af));
+ const code=[];for(const k in F)if(/^(cmd|cns|st\d*)$/.test(k)){const f=find(dir,F[k]);if(f)code.push(f)}
+ const cmdFirst=[...new Set(code)].sort((a,b)=>/\.cmd$/i.test(b.name)-/\.cmd$/i.test(a.name));
+ const info=stateInfo((await Promise.all(cmdFirst.map(text))).join('\n'));
+ for(const n in air)air[n].name=STD[n]||info.anim[n]||air[n].note||guess(+n)+n;
+ const pals=[{n:'Original do arquivo',c:null}];
+ for(let k=1;k<=12;k++){const f=find(dir,F['pal'+k]);if(!f)continue;const b=await f.async('uint8array'),c=[];
+  for(let q=765;q>=0;q-=3)c.push([b[q],b[q+1],b[q+2]]);pals.push({n:`pal${k} (${f.name.split('/').pop()})`,c})}
+ sff.pals.forEach((p,k)=>{if(p.g===1)pals.push({n:'Interna 1,'+p.i,c:v2pal(sff,k)})});
+ const base=sff.v===1?(sff.sp.find(p=>p.g===0&&p.i===0&&p.pal)||sff.sp.find(p=>p.g===9000&&p.pal)||sff.sp.find(p=>p.pal))?.pal:null;
+ const map=new Map();for(const p of sff.sp){const k=p.g+','+p.i;if(!map.has(k))map.set(k,p)}
+ C={kind:classify(air,info),sff,air,pals,base,map,name:slug(def.name.split('/').pop().replace(/\.def$/i,''))};
+ $('pal').replaceChildren(...pals.map((p,k)=>new Option(p.n,k)));$('pal').value=pals[1]?1:0;
+ $('anim').replaceChildren(...Object.keys(air).map(n=>new Option(`${n} - ${air[n].name}`,n)));
+ say(`SFF v${sff.v}: ${sff.sp.length} sprites, ${Object.keys(air).length} animações.`);$('go').disabled=false;preview()}
+async function preview(){const box=$('prev'),a=C.air[$('anim').value];box.textContent='';if(!a)return;
+ try{for(const f of a.f.slice(0,30)){const p=C.map.get(f.g+','+f.i);if(p)box.append(await draw(p,f.flip))}}catch(e){box.textContent=e.message}}
+
+/* ---------- exportar ---------- */
+async function exportZip(){$('go').disabled=true;const bar=$('bar');bar.hidden=false;const t0=performance.now();
+ const out=new JSZip(),used=new Set(),cache=new Map(),csv=['arquivo;animacao;frame;grupo;imagem;eixo_x;eixo_y;ticks'],fails=[],list=[];let n=0,done=0;
+ for(const [num,a] of Object.entries(C.air))a.f.forEach((f,k)=>{const p=C.map.get(f.g+','+f.i);if(p)list.push({p,num,name:a.name,F:k+1,f})});
+ list.forEach(x=>used.add(x.p));
+ for(const p of C.sff.sp)if(!used.has(p))list.push({p,f:{flip:'',t:''}});
+ const index=new Map(C.sff.sp.map((p,k)=>[p,k]));
+ list.forEach((x,k)=>{const id=String(k+1).padStart(4,'0'),dir=folder(x.p);
+  x.file=x.name?`${dir}/${id}_${x.name}_F${x.F}.png`:`${dir}/sem_animacao/${id}_${x.p.g}-${x.p.i}.png`});
+ bar.max=list.length;
+ for(let k=0;k<list.length;k+=32){
+  await Promise.all(list.slice(k,k+32).map(async x=>{const{p,f}=x,key=index.get(p)+f.flip;
+   try{if(!cache.has(key))cache.set(key,png(p,f.flip));
+    out.file(x.file,await cache.get(key));const r=real(C.sff,p);n++;
+    x.row=[x.file,x.num??'',x.F??'',p.g,p.i,p.ax??r.ax,p.ay??r.ay,f.t].join(';')
+   }catch(e){fails.push(`${p.g},${p.i}: ${e.message}`)}done++}));
+  bar.value=done;say(`Exportando ${done} de ${list.length}`);await new Promise(r=>setTimeout(r))}
+ list.forEach(x=>x.row&&csv.push(x.row));
+ bar.value=0;
+ out.file('indice.csv','\ufeff'+csv.join('\n'));if(fails.length)out.file('falhas.txt',fails.join('\n'));
+ say('Compactando...');const url=URL.createObjectURL(await out.generateAsync({type:'blob'}));
+ const a=document.createElement('a');a.href=url;a.download=C.name+'_sprites.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+ say(`${n} arquivos exportados em ${((performance.now()-t0)/1000).toFixed(1)} s${fails.length?`, ${fails.length} falharam (veja falhas.txt)`:''}.`);bar.hidden=true;$('go').disabled=false}
+
+const run=fn=>async()=>{try{await fn()}catch(e){say('Erro: '+e.message);$('bar').hidden=true}};
+$('file').onchange=run(async()=>{say('Abrindo o zip...');zip=await JSZip.loadAsync($('file').files[0]);
+ const defs=[];for(const f of zip.file(/\.def$/i)){const F=filesOf(await text(f));if(F.sprite&&F.anim&&F.cmd)defs.push(f.name)}
+ if(!defs.length)throw Error('Nenhum .def de personagem no zip');
+ $('def').replaceChildren(...defs.map(n=>new Option(n,n)));await load()});
+$('def').onchange=$('enc').onchange=run(load);
+$('pal').onchange=$('anim').onchange=$('keep').onchange=$('force').onchange=run(preview);
+$('go').onclick=run(exportZip);
+</script></body></html>
