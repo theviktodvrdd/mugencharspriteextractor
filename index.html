@@ -11,11 +11,13 @@ select,input[type=text],button{font:inherit;padding:8px;width:100%;box-sizing:bo
 button{background:#d9480f;color:#fff;border:0;border-radius:6px;margin-top:16px;font-weight:700}
 button:disabled{opacity:.4}
 #prev{display:flex;gap:8px;overflow:auto;margin-top:8px;align-items:flex-end;min-height:80px;background:#7775;padding:8px}
+#mode{font-weight:700}
 #prev canvas{image-rendering:pixelated}
 progress{width:100%}
 </style></head><body>
 <h1>Desmontador Mugen</h1>
-<p>Envie o .zip do personagem. Tudo roda no seu aparelho, nada é enviado.</p>
+<label>Modo</label><select id="mode"><option value="char">Sprites de personagem</option><option value="stage">Cenário (estágio)</option></select>
+<p>Envie o .zip do personagem ou do cenário. Tudo roda no seu aparelho, nada é enviado.</p>
 <input type="file" id="file" accept=".zip">
 <p id="msg" role="status"></p>
 <div id="ui" hidden>
@@ -25,8 +27,17 @@ progress{width:100%}
 <label>Grupos que mantêm a cor original (ex.: 1000-1999, 6000)</label><input type="text" id="keep">
 <label>Grupos que sempre recebem a paleta</label><input type="text" id="force">
 <label>Conferir cores por animação</label><select id="anim"></select><div id="prev"></div>
-<button id="go">Exportar sprites em .zip</button><progress id="bar" value="0" hidden></progress>
+<label><input type="checkbox" id="turbo"> Turbo para sprites grandes (mais rápido, zip maior, mesmos pixels)</label>
+<button id="go">Exportar sprites em .zip</button></div>
+<div id="stage-ui" hidden>
+<label>Cenário (.def)</label><select id="sdef"></select>
+<label>Enquadramento</label><select id="sview"><option value="full">Cenário completo (área toda da câmera)</option><option value="screen">Tela do jogo (câmera no centro)</option></select>
+<label>Duração máxima (segundos)</label><input type="text" id="ssec" value="10">
+<label>Taxa de frames</label><select id="sstep"><option value="1">60 fps</option><option value="2" selected>30 fps</option><option value="4">15 fps</option></select>
+<div style="overflow:auto;margin-top:8px"><canvas id="sprev" style="max-width:100%;image-rendering:pixelated"></canvas></div>
+<button id="sgo">Exportar cenário em .zip</button>
 </div>
+<progress id="bar" value="0" hidden></progress>
 <script>
 const $=id=>document.getElementById(id);
 let zip,C;
@@ -66,7 +77,8 @@ function v2pal(s,i){let p=s.pals[i];for(let n=0;p&&!p.c&&n<32;n++)p=s.pals[p.lin
 function pcx(q){const w=(q[8]|q[9]<<8)-(q[4]|q[5]<<8)+1,h=(q[10]|q[11]<<8)-(q[6]|q[7]<<8)+1,bpl=q[66]|q[67]<<8;
  if(q[65]!==1)throw Error('PCX não suportado');
  const t=new Uint8Array(bpl*h);let i=128,j=0;
- while(j<t.length&&i<q.length){let v=q[i++],n=1;if(v>=192){n=v&63;v=q[i++]}t.fill(v,j,j+=n);j=Math.min(j,t.length)}
+ while(j<t.length&&i<q.length){let v=q[i++],n=1;if(v>=192){n=v&63;v=q[i++]}if(n===1)t[j++]=v;else{t.fill(v,j,j+n);j=Math.min(j+n,t.length)}}
+ if(bpl===w)return{w,h,px:t};
  const px=new Uint8Array(w*h);for(let y=0;y<h;y++)px.set(t.subarray(y*bpl,y*bpl+Math.min(w,bpl)),y*w);return{w,h,px}}
 function rle8(s,o){let i=0,j=0;while(i<s.length&&j<o.length){let c=s[i++],n=1;if((c&192)===64){n=c&63;c=s[i++]}for(;n>0&&j<o.length;n--)o[j++]=c}}
 function rle5(s,o){let i=0,j=0;while(j<o.length&&i<s.length){let rl=s[i++],dl=s[i]&127,c=0;if(s[i]>>7)c=s[++i];i++;
@@ -85,13 +97,18 @@ async function pngIdx(q){const d=new DataView(q.buffer,q.byteOffset),idat=[];let
   if(t==='IHDR'){w=d.getUint32(o+8);h=d.getUint32(o+12);depth=q[o+16];type=q[o+17]}
   if(t==='IDAT')idat.push(q.subarray(o+8,o+8+n));o+=n+12}
  if(type!==3&&type!==0)throw Error('PNG não indexado');
- const raw=new Uint8Array(await new Response(new Blob(idat).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
- const len=Math.ceil(w*depth/8),px=new Uint8Array(w*h);let prev=new Uint8Array(len);
- for(let y=0;y<h;y++){const f=raw[y*(len+1)],r=raw.slice(y*(len+1)+1,(y+1)*(len+1));
-  for(let x=0;x<len;x++){const a=x?r[x-1]:0,b=prev[x],c=x?prev[x-1]:0,p=a+b-c,pa=Math.abs(p-a),pb=Math.abs(p-b),pc=Math.abs(p-c);
-   r[x]+=[0,a,b,(a+b)>>1,pa<=pb&&pa<=pc?a:pb<=pc?b:c][f]}
-  for(let x=0;x<w;x++)px[y*w+x]=(r[(x*depth)>>3]>>(8-depth-(x*depth)%8))&((1<<depth)-1);prev=r}
+ const raw=await zstream(new DecompressionStream('deflate'),idat);
+ const len=Math.ceil(w*depth/8),px=new Uint8Array(w*h),mask=(1<<depth)-1;let prev=new Uint8Array(len);
+ for(let y=0;y<h;y++){const s=y*(len+1),f=raw[s],r=raw.subarray(s+1,s+1+len);
+  if(f===1)for(let x=1;x<len;x++)r[x]+=r[x-1];
+  else if(f===2)for(let x=0;x<len;x++)r[x]+=prev[x];
+  else if(f===3)for(let x=0;x<len;x++)r[x]+=((x?r[x-1]:0)+prev[x])>>1;
+  else if(f===4)for(let x=0;x<len;x++){const a=x?r[x-1]:0,b=prev[x],c=x?prev[x-1]:0,pa=Math.abs(b-c),pb=Math.abs(a-c),pc=Math.abs(a+b-2*c);r[x]+=pa<=pb&&pa<=pc?a:pb<=pc?b:c}
+  if(depth===8)px.set(r,y*w);else for(let x=0;x<w;x++)px[y*w+x]=(r[(x*depth)>>3]>>(8-depth-(x*depth)%8))&mask;
+  prev=r}
  return{w,h,px}}
+async function zstream(t,parts){const wr=t.writable.getWriter();for(const p of parts)wr.write(p).catch(()=>{});wr.close().catch(()=>{});
+ return new Uint8Array(await new Response(t.readable).arrayBuffer())}
 
 /* ---------- paleta e desenho ---------- */
 const ranges=t=>t.split(',').map(x=>x.trim()).filter(Boolean).map(x=>{const[a,b]=x.split('-').map(Number);return[a,b??a]});
@@ -104,11 +121,12 @@ function paletteFor(p){const s=C.sff,own=s.v===1?(p.pal||C.base):v2pal(s,p.palId
  return same>=230?ch:own}
 async function pixels(sp){const p=real(C.sff,sp);
  if(p.fmt===11||p.fmt===12)return null;
- let r;
+ const r=await decode(p);r.pal=paletteFor(sp)||[];return r}
+async function decode(p){let r;
  if(p.fmt==='pcx')r=pcx(p.data);else if(p.fmt===10)r=await pngIdx(p.data[0]===137?p.data:p.data.subarray(4));
  else{r={w:p.w,h:p.h,px:new Uint8Array(p.w*p.h)};const q=p.data.subarray(4);
   if(p.fmt===0)r.px.set(p.data.subarray(0,r.px.length));else if(p.fmt===2)rle8(q,r.px);else if(p.fmt===3)rle5(q,r.px);else if(p.fmt===4)lz5(q,r.px);else throw Error('Formato '+p.fmt)}
- r.pal=paletteFor(sp)||[];return r}
+ return r}
 async function rgba(sp,flip){const p=real(C.sff,sp),q=p.data[0]===137?p.data:p.data.subarray(4);
  const im=await createImageBitmap(new Blob([q],{type:'image/png'})),c=document.createElement('canvas');
  c.width=im.width;c.height=im.height;const x=c.getContext('2d'),H=/h/i.test(flip),V=/v/i.test(flip);
@@ -122,18 +140,76 @@ async function draw(sp,flip=''){const r=await pixels(sp);if(!r)return rgba(sp,fl
 
 /* ---------- PNG indexado (sem canvas: muito mais rápido e mantém a paleta) ---------- */
 const CRC=new Uint32Array(256).map((_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n});
+function tables(){const T=[CRC];for(let t=1;t<4;t++)T.push(T[t-1].map(v=>CRC[v&255]^(v>>>8)));return T}
 function chunk(type,data){const o=new Uint8Array(data.length+12),d=new DataView(o.buffer);
  d.setUint32(0,data.length);for(let k=0;k<4;k++)o[4+k]=type.charCodeAt(k);o.set(data,8);
- let c=~0;for(let k=4;k<o.length-4;k++)c=CRC[(c^o[k])&255]^(c>>>8);d.setUint32(o.length-4,~c>>>0);return o}
+ d.setUint32(o.length-4,crc32(o.subarray(4,o.length-4)));return o}
 async function png(sp,flip){const r=await pixels(sp);
  if(!r){const c=await rgba(sp,flip);return new Uint8Array(await(await new Promise(ok=>c.toBlob(ok))).arrayBuffer())}
- const{w,h}=r,px=flipped(r,flip),raw=new Uint8Array((w+1)*h),head=new Uint8Array(13),d=new DataView(head.buffer),pal=new Uint8Array(768);
+ return encode(r,flip)}
+/* compressão rápida: só repete o pixel anterior ou a linha de cima (Huffman fixo). Mesmos pixels. */
+function fastz(raw,stride){
+ let T=fastz.T;if(!T){const rev=(c,n)=>{let r=0;while(n--){r=r<<1|c&1;c>>=1}return r};
+  const lit=[];for(let v=0;v<288;v++){const[c,n]=v<144?[48+v,8]:v<256?[256+v,9]:v<280?[v-256,7]:[v-88,8];lit.push([rev(c,n),n])}
+  const len=[];for(let k=0,b=3;k<29;k++){const x=k<8||k===28?0:(k>>2)-1,base=k===28?258:b;for(let v=base;v<base+(1<<x)&&v<=258;v++)len[v]=[257+k,v-base,x];b+=1<<x}
+  const dist=d=>{for(let k=0,b=1;;k++){const x=k<4?0:(k>>1)-1;if(d<b+(1<<x))return[rev(k,5),d-b,x];b+=1<<x}};
+  T=fastz.T={lit,len,dist}}
+ const{lit,len}=T,n=raw.length,o=new Uint8Array(n+(n>>3)+32),d1=T.dist(1),dr=stride<=32768?T.dist(stride):null;
+ o[0]=0x78;o[1]=1;let p=2,acc=0,nb=0,i=0;
+ const put=(c,l)=>{acc|=c<<nb;nb+=l;while(nb>=8){o[p++]=acc&255;acc>>>=8;nb-=8}};
+ put(3,3);
+ while(i<n){const end=Math.min(n-i,258);let l=0,d=d1;
+  if(i)while(l<end&&raw[i+l]===raw[i+l-1])l++;
+  if(l<end&&dr&&i>=stride){let m=0;while(m<end&&raw[i+m]===raw[i+m-stride])m++;if(m>l){l=m;d=dr}}
+  if(l<3){put(...lit[raw[i++]]);continue}
+  const[c,e,x]=len[l];put(...lit[c]);put(e,x);put(d[0],5);put(d[1],d[2]);i+=l}
+ put(...lit[256]);if(nb)o[p++]=acc&255;
+ let a=1,b=0;for(let k=0;k<n;){for(const e=Math.min(n,k+5552);k<e;k++){a+=raw[k];b+=a}a%=65521;b%=65521}
+ new DataView(o.buffer).setUint32(p,((b<<16)|a)>>>0);return o.slice(0,p+4)}
+async function encode(r,flip,fast){const{w,h}=r,px=flipped(r,flip),raw=new Uint8Array((w+1)*h),head=new Uint8Array(13),d=new DataView(head.buffer),pal=new Uint8Array(768);
  for(let y=0;y<h;y++)raw.set(px.subarray(y*w,(y+1)*w),y*(w+1)+1);
  d.setUint32(0,w);d.setUint32(4,h);head[8]=8;head[9]=3;
  for(let k=0;k<256;k++)pal.set(r.pal[k]||[k,k,k],k*3);
- const z=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+ const z=fast?fastz(raw,w+1):await zstream(new CompressionStream('deflate'),[raw]);
  const parts=[new Uint8Array([137,80,78,71,13,10,26,10]),chunk('IHDR',head),chunk('PLTE',pal),chunk('tRNS',new Uint8Array(1)),chunk('IDAT',z),chunk('IEND',new Uint8Array(0))];
  const out=new Uint8Array(parts.reduce((n,p)=>n+p.length,0));let o=0;for(const p of parts){out.set(p,o);o+=p.length}return out}
+
+/* ---------- workers e zip ---------- */
+function crc32(b){const[a,b1,b2,b3]=T,n=b.length&~3;let c=~0,i=0;
+ for(;i<n;i+=4){c^=b[i]|b[i+1]<<8|b[i+2]<<16|b[i+3]<<24;c=b3[c&255]^b2[(c>>>8)&255]^b1[(c>>>16)&255]^a[c>>>24]}
+ for(;i<b.length;i++)c=a[(c^b[i])&255]^(c>>>8);return~c>>>0}
+/* PNG RGB/RGBA para frames de cenário */
+async function encodeFull({data,w,h,alpha}){const n=alpha?4:3,raw=new Uint8Array((w*n+1)*h);let i=0,o=0;
+ for(let y=0;y<h;y++){o++;if(alpha){raw.set(data.subarray(i,i+w*4),o);i+=w*4;o+=w*4}else for(let x=0;x<w;x++,i+=4){raw[o++]=data[i];raw[o++]=data[i+1];raw[o++]=data[i+2]}}
+ const head=new Uint8Array(13),d=new DataView(head.buffer);d.setUint32(0,w);d.setUint32(4,h);head[8]=8;head[9]=alpha?6:2;
+ const z=await zstream(new CompressionStream('deflate'),[raw]);
+ const parts=[new Uint8Array([137,80,78,71,13,10,26,10]),chunk('IHDR',head),chunk('IDAT',z),chunk('IEND',new Uint8Array(0))];
+ const out=new Uint8Array(parts.reduce((m,p)=>m+p.length,0));let at=0;for(const p of parts){out.set(p,at);at+=p.length}return out}
+async function job(j){let b;if(j.full)b=await encodeFull(j);else{const r=await decode(j);r.pal=j.pal;b=await encode(r,j.flip,j.fast)}return{b,crc:crc32(b)}}
+const T=tables();
+function makePool(){const src='const CRC=new Uint32Array(256).map((_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n});\n'
+  +tables+'\nconst T=tables();\n'+[encodeFull,pcx,rle8,rle5,lz5,pngIdx,zstream,decode,flipped,chunk,fastz,encode,crc32,job].join('\n')
+  +'\nonmessage=async e=>{try{const o=await job(e.data);postMessage(o,[o.b.buffer])}catch(x){postMessage({err:x.message})}}';
+ const url=URL.createObjectURL(new Blob([src],{type:'text/javascript'})),all=[],free=[],queue=[];
+ try{for(let k=Math.min(8,navigator.hardwareConcurrency||4);k>0;k--)all.push(new Worker(url))}catch{}
+ free.push(...all);
+ const next=()=>{while(free.length&&queue.length){const w=free.pop(),{j,ok,no}=queue.shift();
+  const end=()=>{free.push(w);next()};
+  w.onmessage=e=>{e.data.err?no(Error(e.data.err)):ok(e.data);end()};
+  w.onerror=e=>{no(Error(e.message));end()};
+  w.postMessage(j,[j.data.buffer])}};
+ return{size:all.length,run:j=>all.length?new Promise((ok,no)=>{queue.push({j,ok,no});next()}):job(j),
+  close(){all.forEach(w=>w.terminate());URL.revokeObjectURL(url)}}}
+/* zip sem recompressão (PNG já é comprimido) */
+function zipBlob(files){if(files.length>65535)throw Error('Arquivos demais para um único zip');
+ const enc=new TextEncoder(),parts=[],dir=[];let off=0,size=0;
+ for(const f of files){const name=enc.encode(f.name),l=new DataView(new ArrayBuffer(30)),c=new DataView(new ArrayBuffer(46));
+  l.setUint32(0,0x04034b50,true);l.setUint16(4,20,true);l.setUint16(6,0x800,true);l.setUint16(12,33,true);
+  c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x800,true);c.setUint16(14,33,true);
+  for(const[v,at]of[[l,14],[c,16]]){v.setUint32(at,f.crc,true);v.setUint32(at+4,f.b.length,true);v.setUint32(at+8,f.b.length,true);v.setUint16(at+12,name.length,true)}
+  c.setUint32(42,off,true);parts.push(l,name,f.b);dir.push(c,name);off+=30+name.length+f.b.length;size+=46+name.length}
+ const e=new DataView(new ArrayBuffer(22));e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,size,true);e.setUint32(16,off,true);
+ return new Blob([...parts,...dir,e],{type:'application/zip'})}
 
 /* ---------- animações e nomes ---------- */
 const STD={0:'idle',5:'virando',6:'virando_agachado',10:'agachando',11:'agachado',12:'levantando',20:'andar_frente',21:'andar_tras',40:'inicio_pulo',41:'pulo',42:'pulo_frente',43:'pulo_tras',47:'aterrissando',100:'correr',105:'recuo',120:'inicio_defesa',130:'defesa',131:'defesa_agachada',132:'defesa_aerea',170:'derrota',175:'empate',180:'vitoria',190:'intro',195:'provocacao',5000:'apanhando_em_pe',5020:'apanhando_agachado',5030:'apanhando_no_ar',5050:'caindo',5100:'batendo_no_chao',5110:'caido',5120:'levantando_do_chao',5150:'morto'};
@@ -202,7 +278,7 @@ async function preview(){const box=$('prev'),a=C.air[$('anim').value];box.textCo
 
 /* ---------- exportar ---------- */
 async function exportZip(){$('go').disabled=true;const bar=$('bar');bar.hidden=false;const t0=performance.now();
- const out=new JSZip(),used=new Set(),cache=new Map(),csv=['arquivo;animacao;frame;grupo;imagem;eixo_x;eixo_y;ticks'],fails=[],list=[];let n=0,done=0;
+ const files=[],used=new Set(),cache=new Map(),csv=['arquivo;animacao;frame;grupo;imagem;eixo_x;eixo_y;ticks'],fails=[],list=[];let n=0,done=0;
  for(const [num,a] of Object.entries(C.air))a.f.forEach((f,k)=>{const p=C.map.get(f.g+','+f.i);if(p)list.push({p,num,name:a.name,F:k+1,f})});
  list.forEach(x=>used.add(x.p));
  for(const p of C.sff.sp)if(!used.has(p))list.push({p,f:{flip:'',t:''}});
@@ -210,26 +286,163 @@ async function exportZip(){$('go').disabled=true;const bar=$('bar');bar.hidden=f
  list.forEach((x,k)=>{const id=String(k+1).padStart(4,'0'),dir=folder(x.p);
   x.file=x.name?`${dir}/${id}_${x.name}_F${x.F}.png`:`${dir}/sem_animacao/${id}_${x.p.g}-${x.p.i}.png`});
  bar.max=list.length;
- for(let k=0;k<list.length;k+=32){
-  await Promise.all(list.slice(k,k+32).map(async x=>{const{p,f}=x,key=index.get(p)+f.flip;
-   try{if(!cache.has(key))cache.set(key,png(p,f.flip));
-    out.file(x.file,await cache.get(key));const r=real(C.sff,p);n++;
+ const pool=makePool(),pals=new Map(),fast=$('turbo').checked;
+ const palIds=new Map(),sid=p=>{const src=paletteFor(p)||[];if(!palIds.has(src))palIds.set(src,palIds.size);return index.get(real(C.sff,p))+':'+palIds.get(src)};
+ const make=async(p,flip)=>{const r=real(C.sff,p);
+  if(r.fmt===11||r.fmt===12){const b=await png(p,flip);return{b,crc:crc32(b)}}
+  const src=paletteFor(p)||[];let pal=pals.get(src);
+  if(!pal){pal=[];for(let k=0;k<256;k++)pal[k]=src[k]||[k,k,k];pals.set(src,pal)}
+  return pool.run({fmt:r.fmt,w:r.w,h:r.h,data:r.data.slice(),pal,flip,fast})};
+ let next=0;
+ const lane=async()=>{while(next<list.length){const x=list[next++],{p,f}=x,key=sid(p)+f.flip;
+   try{if(!cache.has(key))cache.set(key,make(p,f.flip));
+    const o=await cache.get(key),r=real(C.sff,p);files.push({name:x.file,b:o.b,crc:o.crc});n++;
     x.row=[x.file,x.num??'',x.F??'',p.g,p.i,p.ax??r.ax,p.ay??r.ay,f.t].join(';')
-   }catch(e){fails.push(`${p.g},${p.i}: ${e.message}`)}done++}));
-  bar.value=done;say(`Exportando ${done} de ${list.length}`);await new Promise(r=>setTimeout(r))}
+   }catch(e){fails.push(`${p.g},${p.i}: ${e.message}`)}
+   if(++done%50===0||done===list.length){bar.value=done;say(`Exportando ${done} de ${list.length}`)}}};
+ try{await Promise.all(Array.from({length:Math.max(32,pool.size*4)},lane))}finally{pool.close()}
  list.forEach(x=>x.row&&csv.push(x.row));
  bar.value=0;
- out.file('indice.csv','\ufeff'+csv.join('\n'));if(fails.length)out.file('falhas.txt',fails.join('\n'));
- say('Compactando...');const url=URL.createObjectURL(await out.generateAsync({type:'blob'}));
+ files.sort((a,b)=>a.name<b.name?-1:1);
+ const add=(name,t)=>{const b=new TextEncoder().encode(t);files.push({name,b,crc:crc32(b)})};
+ add('indice.csv','\ufeff'+csv.join('\n'));if(fails.length)add('falhas.txt',fails.join('\n'));
+ say('Compactando...');const url=URL.createObjectURL(zipBlob(files));
  const a=document.createElement('a');a.href=url;a.download=C.name+'_sprites.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
  say(`${n} arquivos exportados em ${((performance.now()-t0)/1000).toFixed(1)} s${fails.length?`, ${fails.length} falharam (veja falhas.txt)`:''}.`);bar.hidden=true;$('go').disabled=false}
 
 const run=fn=>async()=>{try{await fn()}catch(e){say('Erro: '+e.message);$('bar').hidden=true}};
-$('file').onchange=run(async()=>{say('Abrindo o zip...');zip=await JSZip.loadAsync($('file').files[0]);
+$('file').onchange=run(async()=>{say('Abrindo o zip...');$('ui').hidden=$('stage-ui').hidden=true;zip=await JSZip.loadAsync($('file').files[0]);
+ if($('mode').value==='stage')return openStages();
  const defs=[];for(const f of zip.file(/\.def$/i)){const F=filesOf(await text(f));if(F.sprite&&F.anim&&F.cmd)defs.push(f.name)}
  if(!defs.length)throw Error('Nenhum .def de personagem no zip');
  $('def').replaceChildren(...defs.map(n=>new Option(n,n)));await load()});
 $('def').onchange=$('enc').onchange=run(load);
 $('pal').onchange=$('anim').onchange=$('keep').onchange=$('force').onchange=run(preview);
 $('go').onclick=run(exportZip);
+
+/* ---------- cenário ---------- */
+let S;
+function sections(t){const o=[];let c;for(let l of t.split(/\r?\n/)){l=l.split(';')[0].trim();if(!l)continue;
+ const h=l.match(/^\[(.*)\]/);if(h){o.push(c={name:h[1].trim(),kv:{},lines:[]});continue}if(!c)continue;c.lines.push(l);
+ const i=l.indexOf('=');if(i>0)c.kv[l.slice(0,i).trim().toLowerCase()]=l.slice(i+1).trim()}return o}
+const nums=(v,...d)=>{const a=(v??'').split(',');return d.map((x,k)=>{const n=parseFloat(a[k]);return isNaN(n)?x:n})};
+function action(sec){const f=[];let loop=0;for(const l of sec.lines){if(/^loopstart/i.test(l)){loop=f.length;continue}
+ const a=l.split(',').map(x=>x.trim());if(a.length<5||!/^-?\d+$/.test(a[0]))continue;
+ f.push({g:+a[0],i:+a[1],x:+a[2]||0,y:+a[3]||0,t:+a[4],flip:a[5]||'',trans:(a[6]||'').toLowerCase()})}return{f,loop:loop<f.length?loop:0}}
+function blendOf(tr,alpha){tr=(tr||'').toLowerCase();if(!tr||tr==='none'||tr==='default')return null;
+ let m=tr.match(/^as(\d+)d(\d+)/);if(m)return{s:+m[1],d:+m[2]};
+ if(tr==='s'||tr==='sub')return{s:256,d:256,sub:true};if(tr==='a1'||tr==='add1')return{s:256,d:128};
+ if(tr==='a'||tr==='add')return{s:256,d:256};
+ if(tr==='addalpha'){const[a,b]=nums(alpha,256,0);return{s:a,d:b}}return null}
+
+async function loadStage(){
+ say('Lendo cenário...');$('sgo').disabled=true;S=null;
+ const def=zip.file($('sdef').value),dir=def.name.slice(0,def.name.lastIndexOf('/')+1),secs=sections(await text(def));
+ const get=n=>secs.find(x=>x.name.toLowerCase()===n)?.kv||{};
+ const sf=find(dir,get('bgdef').spr);if(!sf)throw Error('SFF do cenário não encontrado no zip');
+ const sff=loadSFF(await sf.async('uint8array'));
+ const base=sff.v===1?sff.sp.find(p=>p.pal)?.pal:null;C={sff,base,pals:[]};
+ const map=new Map();for(const p of sff.sp){const k=p.g+','+p.i;if(!map.has(k))map.set(k,p)}
+ const anims={};for(const x of secs){const m=x.name.match(/^begin\s+action\s+(\d+)/i);if(m)anims[+m[1]]=action(x)}
+ const cam=get('camera'),info=get('stageinfo'),[lw,lh]=nums(info.localcoord,320,240),hi=+info.hires?2:1;
+ const layers=[];let prev=null,skipped=0;
+ for(const x of secs){if(!/^bg( |$)/i.test(x.name))continue;const k=x.kv,type=(k.type||'normal').toLowerCase();if(type==='dummy'){skipped++;continue}
+  const e={name:slug(x.name.slice(2))||'camada',layer:+k.layerno||0,start:nums(k.start,0,0),vel:nums(k.velocity,0,0),
+   sx:nums(k['sin.x'],0,0,0),sy:nums(k['sin.y'],0,0,0),tile:nums(k.tile,0,0),sp:nums(k.tilespacing,0,0),
+   scale:nums(k.scalestart,1,1),mask:+k.mask||0,blend:blendOf(k.trans,k.alpha),win:k.window?nums(k.window,0,0,lw-1,lh-1):null};
+  if(k.tilespacing&&!k.tilespacing.includes(','))e.sp[1]=e.sp[0];
+  if(+k.positionlink&&prev){e.start=[e.start[0]+prev.start[0],e.start[1]+prev.start[1]];e.vel=prev.vel;e.sx=prev.sx;e.sy=prev.sy}
+  if(type==='anim'){e.a=anims[+k.actionno]}else{const[g,i]=nums(k.spriteno,0,0);e.a={f:[{g,i,x:0,y:0,t:-1,flip:'',trans:''}],loop:0}}
+  prev=e;if(e.a?.f.length)layers.push(e);else skipped++}
+ layers.sort((a,b)=>a.layer-b.layer);
+ if(!layers.length)throw Error('Nenhuma camada [BG] encontrada');
+ S={sff,map,layers,lw,lh,hi,cache:new Map(),cam,scale:nums(info.xscale,1).concat(nums(info.yscale,1)),name:slug(def.name.split('/').pop().replace(/\.def$/i,'')),
+  missing:new Set(),ctrl:secs.some(x=>/^bgctrl /i.test(x.name)),skipped};
+ await stagePreview()}
+
+async function sprite(f,mask){const key=[f.g,f.i,f.flip,mask].join();if(S.cache.has(key))return S.cache.get(key);
+ let out=null;const sp=S.map.get(f.g+','+f.i);
+ if(sp)try{const p=real(S.sff,sp),r=await pixels(p);let c;
+   if(!r)c=await rgba(p,f.flip);else{const px=flipped(r,f.flip),id=new ImageData(r.w,r.h);
+    for(let k=0;k<px.length;k++){const v=px[k];if(v||!mask){const col=r.pal[v]||[v,v,v];id.data.set([col[0],col[1],col[2],255],k*4)}}
+    c=document.createElement('canvas');c.width=r.w;c.height=r.h;c.getContext('2d').putImageData(id,0,0)}
+   out={c,ax:sp.ax??p.ax,ay:sp.ay??p.ay}}catch(e){S.missing.add(`${f.g},${f.i}: ${e.message}`)}
+ else if(f.g>=0)S.missing.add(`${f.g},${f.i}: não existe no SFF`);
+ S.cache.set(key,out);return out}
+
+function frameAt(a,t){const{f,loop}=a;let k=0;for(;k<f.length;k++){if(f[k].t<0)return k;if(t<f[k].t)return k;t-=f[k].t}
+ const len=f.slice(loop).reduce((n,x)=>n+Math.max(x.t,0),0);if(!len)return f.length-1;t%=len;
+ for(k=loop;k<f.length-1&&t>=f[k].t;k++)t-=f[k].t;return k}
+const wave=([a,p,ph],t)=>p?a*Math.sin(2*Math.PI*(t+ph)/p):0;
+const state=(e,t)=>[frameAt(e.a,t),Math.round((e.start[0]+e.vel[0]*t+wave(e.sx,t))*S.hi),Math.round((e.start[1]+e.vel[1]*t+wave(e.sy,t))*S.hi)];
+
+function view(){const full=$('sview').value==='full',c=S.cam,n=(k,d)=>nums(c[k],d)[0];
+ const l=full?n('boundleft',0):0,r=full?n('boundright',0):0,hiY=full?n('boundhigh',0):0,lo=full?n('boundlow',0):0;
+ return{full,w:Math.round((S.lw+r-l)*S.hi),h:Math.round((S.lh+lo-hiY)*S.hi),top:-hiY*S.hi}}
+
+function blit(x,img,dx,dy,w,h,b,clip){if(!b){x.drawImage(img,dx,dy,w,h);return}
+ if(!b.sub&&b.s===256&&b.d===256){x.globalCompositeOperation='lighter';x.drawImage(img,dx,dy,w,h);x.globalCompositeOperation='source-over';return}
+ const x0=Math.max(clip[0],Math.floor(dx)),y0=Math.max(clip[1],Math.floor(dy)),x1=Math.min(clip[2],Math.ceil(dx+w)),y1=Math.min(clip[3],Math.ceil(dy+h));
+ if(x1<=x0||y1<=y0)return;const t=new OffscreenCanvas(x1-x0,y1-y0).getContext('2d');t.imageSmoothingEnabled=false;t.drawImage(img,dx-x0,dy-y0,w,h);
+ const s=t.getImageData(0,0,x1-x0,y1-y0).data,o=x.getImageData(x0,y0,x1-x0,y1-y0),d=o.data;
+ for(let i=0;i<s.length;i+=4){if(!s[i+3])continue;const a=s[i+3]/255;
+  for(let c=0;c<3;c++){const src=s[i+c]*a*b.s/256;d[i+c]=b.sub?d[i+c]-src:d[i+c]*(1-a*(1-b.d/256))+src}
+  d[i+3]=Math.max(d[i+3],s[i+3])}
+ x.putImageData(o,x0,y0)}
+
+async function render(cv,t,layers,bg){const v=view();cv.width=v.w;cv.height=v.h;
+ const x=cv.getContext('2d',{willReadFrequently:true});x.imageSmoothingEnabled=false;if(bg){x.fillStyle='#000';x.fillRect(0,0,v.w,v.h)}
+ for(const e of layers){const[k,px,py]=state(e,t),f=e.a.f[k],s=await sprite(f,e.mask);if(!s)continue;
+  const zx=e.scale[0]*S.scale[0]*S.hi,zy=e.scale[1]*S.scale[1]*S.hi,w=s.c.width*zx,h=s.c.height*zy;
+  const bx=v.w/2+px+f.x*S.hi-(/h/i.test(f.flip)?s.c.width-s.ax:s.ax)*zx,by=v.top+py+f.y*S.hi-(/v/i.test(f.flip)?s.c.height-s.ay:s.ay)*zy;
+  let clip=[0,0,v.w,v.h];
+  if(e.win&&!v.full){const q=e.win.map(n=>n*S.hi);clip=[Math.max(0,q[0]),Math.max(0,q[1]),Math.min(v.w,q[2]+1),Math.min(v.h,q[3]+1)]}
+  const axis=(pos,size,gap,tile,max)=>{const step=size+gap*S.hi;if(!tile||step<=0)return[pos];const o=[];
+   if(tile===1){for(let p=pos-Math.ceil((pos+size)/step)*step;p<max;p+=step)o.push(p)}else for(let n=0;n<tile;n++)o.push(pos+n*step);return o};
+  x.save();x.beginPath();x.rect(clip[0],clip[1],clip[2]-clip[0],clip[3]-clip[1]);x.clip();
+  const b=f.trans?blendOf(f.trans):e.blend;
+  for(const yy of axis(by,h,e.sp[1],e.tile[1],v.h))for(const xx of axis(bx,w,e.sp[0],e.tile[0],v.w))blit(x,s.c,xx,yy,w,h,b,clip);
+  x.restore()}}
+
+async function stagePreview(){await render($('sprev'),0,S.layers,true);$('sgo').disabled=false;
+ say(`${S.layers.length} camadas, ${$('sprev').width}×${$('sprev').height}px.${S.ctrl?' Aviso: efeitos [BGCtrl] são ignorados.':''}${S.missing.size?` ${S.missing.size} sprite(s) com problema.`:''}`)}
+
+/* duração do ciclo completo, em ticks (60 = 1 s) */
+function cycle(max){const gcd=(a,b)=>b?gcd(b,a%b):a;let n=1;
+ const add=p=>{p=Math.round(p);if(p>0)n=Math.min(n/gcd(n,p)*p,max)};
+ for(const e of S.layers){const f=e.a.f;if(f.length>1&&!f.some(q=>q.t<0))add(f.slice(e.a.loop).reduce((s,q)=>s+q.t,0));
+  if(e.sx[0])add(e.sx[1]);if(e.sy[0])add(e.sy[1]);
+  for(const ax of[0,1])if(e.vel[ax]){const sp=S.map.get(f[0].g+','+f[0].i),r=sp&&real(S.sff,sp),c=S.cache.get([f[0].g,f[0].i,f[0].flip,e.mask].join());
+   const size=c?(ax?c.c.height:c.c.width)/S.hi:0;add(e.tile[ax]===1&&size?(size+e.sp[ax])/Math.abs(e.vel[ax]):max)}}
+ return n}
+
+async function exportStage(){$('sgo').disabled=true;const bar=$('bar');bar.hidden=false;const t0=performance.now();
+ const files=[],cv=document.createElement('canvas'),step=+$('sstep').value,max=Math.max(1,Math.round((parseFloat($('ssec').value.replace(',','.'))||10)*60));
+ const total=cycle(max),frames=[];let last;
+ for(let t=0;t<total;t+=step){const key=JSON.stringify(S.layers.map(e=>state(e,t))),d=Math.min(step,total-t);
+  if(key===last)frames.at(-1).d+=d;else frames.push({t,d}),last=key}
+ const pool=makePool(),busy=new Set(),all=frames.length+S.layers.length;bar.max=all;let done=0,error;
+ /* desenha no principal; compacta nos workers, com fila limitada para não estourar a memória */
+ const send=async(name,alpha)=>{const{width:w,height:h}=cv,data=cv.getContext('2d').getImageData(0,0,w,h).data;
+  const q=pool.run({full:true,data,w,h,alpha}).then(o=>{files.push({name,b:o.b,crc:o.crc});bar.value=++done;say(`Montando ${done} de ${all}`)})
+   .catch(e=>{error=e}).finally(()=>busy.delete(q));busy.add(q);
+  while(busy.size>=Math.max(2,pool.size*2))await Promise.race(busy);if(error)throw error};
+ const csv=['arquivo;tick_inicial;duracao_ticks'];
+ try{for(let k=0;k<frames.length;k++){const f=frames[k],name=`cenario/frame_${String(k+1).padStart(4,'0')}.png`;
+   await render(cv,f.t,S.layers,true);csv.push([name,f.t,f.d].join(';'));await send(name,false)}
+  for(let k=0;k<S.layers.length;k++){const e=S.layers[k];await render(cv,0,[e],false);
+   await send(`camadas/${String(k+1).padStart(2,'0')}_layer${e.layer}_${e.name}.png`,true)}
+  await Promise.all(busy);if(error)throw error}finally{pool.close()}
+ files.sort((a,b)=>a.name<b.name?-1:1);
+ const add=(name,t)=>{const b=new TextEncoder().encode(t);files.push({name,b,crc:crc32(b)})};
+ add('frames.csv','\ufeff'+csv.join('\n'));if(S.missing.size)add('falhas.txt',[...S.missing].join('\n'));
+ const url=URL.createObjectURL(zipBlob(files)),a=document.createElement('a');
+ a.href=url;a.download=S.name+'_cenario.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+ say(`${frames.length} frames e ${S.layers.length} camadas exportados em ${((performance.now()-t0)/1000).toFixed(1)} s.`);bar.hidden=true;$('sgo').disabled=false}
+
+async function openStages(){const defs=[];for(const f of zip.file(/\.def$/i))if(sections(await text(f)).some(x=>x.name.toLowerCase()==='bgdef'))defs.push(f.name);
+ if(!defs.length)throw Error('Nenhum .def de cenário no zip');
+ $('sdef').replaceChildren(...defs.map(n=>new Option(n,n)));$('stage-ui').hidden=false;await loadStage()}
+$('sdef').onchange=run(loadStage);$('sview').onchange=run(stagePreview);$('sgo').onclick=run(exportStage);
+$('mode').onchange=()=>{$('ui').hidden=$('stage-ui').hidden=true;$('file').value='';say('')};
 </script></body></html>
